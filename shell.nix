@@ -8,7 +8,7 @@ pkgs.stdenv.mkDerivation {
   buildInputs = with pkgs; [
     rustup
     cargo
-    arena
+    cutechess
     cargo-flamegraph
   ];
 }
