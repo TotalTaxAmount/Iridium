@@ -1,93 +1,108 @@
-use std::{
-  f32::{consts::E, INFINITY},
-  thread::{Builder, JoinHandle},
-  vec,
+use std::sync::{
+  atomic::{AtomicBool, Ordering},
+  Arc,
 };
-
-use Iridium::pos_to_alph;
+use std::time::{Duration, Instant};
 
 use crate::{
-  engine::{self, engine::Engine},
+  engine::engine::{Engine, SearchResult},
   movegen::movegen::MoveGen,
-  structs::{Board, Line, Move, Sides},
+  structs::Board,
 };
 
 pub struct ThreadPool {
-  pub threads: Vec<JoinHandle<(f32, Option<Move>, Line)>>,
   pub limit: u8,
 }
 
 impl ThreadPool {
   pub fn new(thread_limit: u8) -> Self {
+    let cores = std::thread::available_parallelism()
+      .map(|n| n.get())
+      .unwrap_or(1);
+
     Self {
-      threads: vec![],
-      limit: thread_limit,
+      limit: (thread_limit as usize).min(cores).max(1) as u8,
     }
   }
 
-  pub fn search(&mut self, board: Board, side: Sides, depth: u8) -> Option<(Move, Line)> {
-    let moves: Vec<Move> = MoveGen::gen_moves(board.clone(), side, true);
-    let num_moves = moves.len().try_into().unwrap();
-    let mut best_move: Option<(Move, Line)> = None;
-    let mut best_eval = if side == Sides::WHITE {
-      -INFINITY
-    } else {
-      INFINITY
-    };
+  pub fn search(
+    &mut self, board: Board, max_depth: u8, budget: Option<Duration>, stop: Option<Arc<AtomicBool>>,
+  ) -> Option<SearchResult> {
+    self.search_with_progress(board, max_depth, budget, stop, |_| {})
+  }
 
-    let thread_limit = self.limit.min(num_moves);
+  pub fn search_with_progress<F>(
+    &mut self, board: Board, max_depth: u8, budget: Option<Duration>,
+    stop: Option<Arc<AtomicBool>>, mut report: F,
+  ) -> Option<SearchResult>
+  where
+    F: FnMut(&SearchResult),
+  {
+    let moves = MoveGen::gen_moves(board, board.turn, true);
 
-    let chuck_size = num_moves.div_ceil(thread_limit);
-
-    for (i, chunk) in moves
-      .chunks(chuck_size.into())
-      .map(|x| x.to_vec())
-      .enumerate()
-    {
-
-      let builder = Builder::new().name(format!("Eval thread builder {}", i).into());
-
-      let handle = builder.spawn(move || {
-        let mut best_eval = if side == Sides::WHITE {
-          -INFINITY
-        } else {
-          INFINITY
-        };
-
-        // let mut best_move = chunk[0];
-        // let mut best_line = Line::new();
-
-        // let mut engine = Engine::new();
-        let mut engine: Engine = Engine::new();
-
-        let res = engine.alpha_beta_max(board.clone(), chunk, -INFINITY, INFINITY, depth - 1, Line::new());
-
-        
-
-        (res.0, res.1.clone().get(0) , res.1)
-      });
-
-      match handle {
-        Ok(h) => self.threads.push(h),
-        Err(_) => {}
-      }
+    if moves.is_empty() {
+      return None;
     }
 
-    for handle in self.threads.drain(..) {
-      if let Ok((eval, m, line)) = handle.join() {
-        if (side == Sides::WHITE && eval > best_eval) || (side == Sides::BLACK && eval < best_eval)
-        // if eval > best_eval
-        {
-          best_eval = eval;
-          best_move = match m {
-              Some(m) => Some((m, line)),
-              None => None
-          }
+    let num_threads = (self.limit as usize).min(moves.len()).max(1);
+    let chunk_size = moves.len().div_ceil(num_threads);
+
+    // Engines live across iterations so the transposition table and previous
+    // results carry over between depths.
+    let mut engines: Vec<Engine> = (0..num_threads).map(|_| Engine::new()).collect();
+
+    let start = Instant::now();
+    let mut best: Option<SearchResult> = None;
+
+    for depth in 1..=max_depth.max(1) {
+      let deadline = budget.map(|budget| start + budget);
+
+      let results: Option<Vec<SearchResult>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = moves
+          .chunks(chunk_size)
+          .zip(engines.iter_mut())
+          .map(|(chunk, engine)| {
+            let chunk = chunk.to_vec();
+            engine.set_deadline(deadline);
+            engine.set_stop(stop.clone());
+
+            scope.spawn(move || engine.search_chunk(board, &chunk, depth, deadline))
+          })
+          .collect();
+
+        handles
+          .into_iter()
+          .map(|handle| handle.join().ok().flatten())
+          .collect::<Option<Vec<_>>>()
+      });
+
+      let Some(results) = results else {
+        break;
+      };
+
+      if let Some(best_of_depth) = results
+        .into_iter()
+        .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap())
+      {
+        report(&best_of_depth);
+        best = Some(best_of_depth);
+      }
+
+      if stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::Relaxed))
+      {
+        break;
+      }
+
+      if let Some(budget) = budget {
+        // Stop before starting an iteration that will not finish in time.
+        if start.elapsed() * 2 >= budget {
+          break;
         }
       }
     }
 
-    println!("Best eval: {}, Best Moves {:?}", best_eval, best_move);
-    best_move
+    best
   }
 }

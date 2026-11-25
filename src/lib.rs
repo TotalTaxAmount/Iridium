@@ -1,22 +1,27 @@
-use std::{fmt::Error, io};
+use std::{fmt::Error, io, io::Write};
 
 pub const NAME: &str = "Iridium";
 pub const AUTHOR: &str = "TotalTaxAmount";
 
-pub fn get_input(prompt: &str) -> String {
-  println!("{}", prompt);
-  let mut input = String::new();
-  match io::stdin().read_line(&mut input) {
-    Ok(_) => {}
-    Err(_) => {}
+pub fn get_input(prompt: &str) -> Option<String> {
+  if !prompt.is_empty() {
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
   }
 
-  return input.trim().to_string();
+  let mut input = String::new();
+  match io::stdin().read_line(&mut input) {
+    Ok(0) => return None, // EOF
+    Ok(_) => {}
+    Err(_) => return None,
+  }
+
+  Some(input.trim().to_string())
 }
 
 pub fn pos_to_alph(pos: u8) -> Result<String, Error> {
   if pos > 63 {
-    println!("{} is out of range", pos);
+    eprintln!("{} is out of range", pos);
     return Err(Error);
   }
 
@@ -31,7 +36,7 @@ pub fn pos_to_alph(pos: u8) -> Result<String, Error> {
     6 => "g",
     7 => "h",
     _ => {
-      println!("{} is out of bounds!", pos);
+      eprintln!("{} is out of bounds!", pos);
       return Err(Error);
     }
   };
@@ -44,7 +49,7 @@ pub fn alph_to_pos(alph: &str) -> Result<u8, Error> {
   let rank = match r.parse::<u8>() {
     Ok(r) => r - 1,
     Err(_) => {
-      println!("Failed to convert to pos");
+      eprintln!("Failed to convert to pos");
       return Err(Error);
     }
   };
@@ -59,7 +64,7 @@ pub fn alph_to_pos(alph: &str) -> Result<u8, Error> {
     "g" => 6,
     "h" => 7,
     _ => {
-      println!("{} is not a valid file!", f);
+      eprintln!("{} is not a valid file!", f);
       return Err(Error);
     }
   };

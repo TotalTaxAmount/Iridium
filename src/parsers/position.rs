@@ -1,8 +1,8 @@
 use std::fmt::Error;
 
-use crate::structs::{BitBoard, Board, Move, Pieces, Sides};
-
 use crate::lib::alph_to_pos;
+use crate::movegen::movegen::MoveGen;
+use crate::structs::{Board, Move, Pieces};
 
 use super::fen::Fen;
 
@@ -11,69 +11,23 @@ impl Position {
   pub fn parse_position(args: &[&str]) -> Result<Board, Error> {
     let mut board: Board = Board::default();
     let mut token_id = 0;
+
     while let Some(t) = args.get(token_id) {
       match *t {
-        "startpos" => {}
+        "startpos" => board = Board::default(),
         "fen" => {
-          if let Ok(b) = Fen::from_fen(&args[(token_id + 1)..(token_id + 7)]) {
-            board = b;
-          } else {
-            println!("Error parsing fen");
-            return Err(Error);
-          }
+          // A FEN is always six fields
+          let end = (token_id + 7).min(args.len());
+          let fen = args.get(token_id + 1..end).ok_or(Error)?;
+          board = Fen::from_fen(fen).map_err(|_| Error)?;
+          token_id = end - 1;
         }
         "moves" => {
-          for (move_count, m) in args[(token_id + 1)..].iter().enumerate() {
-            let (start_str, end_str) = m.split_at(2);
-            let start = match alph_to_pos(start_str) {
-              Ok(s) => s,
-              Err(e) => {
-                println!("{}", e);
-                return Err(Error);
-              }
-            };
-
-            let dest = match alph_to_pos(end_str) {
-              Ok(e) => e,
-              Err(e) => {
-                println!("{}", e);
-                return Err(Error);
-              }
-            };
-
-            let mut bmove: Move = Default::default();
-
-            for (side, sides) in board.bb_pieces.into_iter().enumerate() {
-              for pieces in sides.into_iter() {
-                if pieces & BitBoard::from_pos(start) != BitBoard(0) {
-                  bmove.start = start;
-                  bmove.dest = dest;
-                }
-
-                for (piece, pieces) in board.bb_pieces[!Sides::from_usize(side).unwrap() as usize]
-                  .into_iter()
-                  .enumerate()
-                {
-                  if BitBoard::from_pos(dest) & pieces != BitBoard(0) {
-                    bmove.capture = Pieces::from_usize(piece);
-                  }
-                }
-
-                // if Sides::from_usize(side) != move_side
-                //   && move_side != None
-                // {
-                //   for (piece, pieces) in board.bb_pieces[side].into_iter().enumerate() {
-                //     if pieces & BitBoard::from_pos(dest) != BitBoard(0) {
-                //       println!("Move {} ({}{}) is a capture", board.full_moves, start_str, end_str);
-                //       bmove.capture = Pieces::from_usize(piece);
-                //     }
-                //   }
-                // }
-              }
-            }
-
-            board.apply_move(bmove);
+          for text in &args[(token_id + 1)..] {
+            let m = Self::parse_uci_move(board, text)?;
+            board.apply_move(m);
           }
+          return Ok(board);
         }
         _ => {}
       }
@@ -81,5 +35,27 @@ impl Position {
     }
 
     Ok(board)
+  }
+
+  fn parse_uci_move(board: Board, text: &str) -> Result<Move, Error> {
+    if text.len() < 4 {
+      return Err(Error);
+    }
+
+    let start = alph_to_pos(&text[0..2])?;
+    let dest = alph_to_pos(&text[2..4])?;
+
+    let promotion = match text.as_bytes().get(4).map(|b| b.to_ascii_lowercase()) {
+      Some(b'q') => Some(Pieces::QUEEN),
+      Some(b'r') => Some(Pieces::ROOK),
+      Some(b'b') => Some(Pieces::BISHOP),
+      Some(b'n') => Some(Pieces::KNIGHT),
+      _ => None,
+    };
+
+    MoveGen::gen_moves(board, board.turn, true)
+      .into_iter()
+      .find(|m| m.start == start && m.dest == dest && m.promotion == promotion)
+      .ok_or(Error)
   }
 }

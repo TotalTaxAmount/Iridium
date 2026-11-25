@@ -147,7 +147,7 @@ impl Time {
         }
 
         "movetime" => {
-          if let Some(movetime) = time_args.get(3) {
+          if let Some(movetime) = time_args.get(token_id + 1) {
             if let Ok(t) = movetime.parse::<u32>() {
               constraints.movetime = Some(t);
             }

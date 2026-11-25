@@ -1,51 +1,167 @@
-use std::{cmp::min, vec};
 use crate::structs::{BitBoard, Board, Move, Pieces, Sides};
 
 pub struct MoveGen;
+
 impl MoveGen {
-  const ROW: i8 = 8;
+  const KNIGHT_STEPS: [(i8, i8); 8] = [
+    (1, 2),
+    (2, 1),
+    (2, -1),
+    (1, -2),
+    (-1, -2),
+    (-2, -1),
+    (-2, 1),
+    (-1, 2),
+  ];
+
+  const KING_STEPS: [(i8, i8); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+  ];
+
+  const BISHOP_DIRS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
+  const ROOK_DIRS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
   pub fn gen_moves(board: Board, side: Sides, legal_check: bool) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
+    let pieces = board.bb_pieces[side as usize];
 
-    for (piece, bb) in board.bb_pieces[side as usize].into_iter().enumerate() {
-      match Pieces::from_usize(piece) {
-        Some(Pieces::PAWN) => moves.append(&mut Self::pawn_moves(bb, board, side)),
-        Some(Pieces::BISHOP) => moves.append(&mut Self::bishop_moves(bb, board, side)),
-        Some(Pieces::KNIGHT) => moves.append(&mut Self::knight_moves(bb, board, side)),
-        Some(Pieces::ROOK) => moves.append(&mut Self::rook_moves(bb, board, side)),
-        Some(Pieces::QUEEN) => moves.append(&mut Self::queen_moves(bb, board, side)),
-        Some(Pieces::KING) => moves.append(&mut Self::king_moves(bb, board, side)),
-
-        None => continue,
-      }
-    }
+    moves.append(&mut Self::pawn_moves(
+      pieces[Pieces::PAWN as usize],
+      board,
+      side,
+    ));
+    moves.append(&mut Self::knight_moves(
+      pieces[Pieces::KNIGHT as usize],
+      board,
+      side,
+    ));
+    moves.append(&mut Self::bishop_moves(
+      pieces[Pieces::BISHOP as usize],
+      board,
+      side,
+    ));
+    moves.append(&mut Self::rook_moves(
+      pieces[Pieces::ROOK as usize],
+      board,
+      side,
+    ));
+    moves.append(&mut Self::queen_moves(
+      pieces[Pieces::QUEEN as usize],
+      board,
+      side,
+    ));
+    moves.append(&mut Self::king_moves(
+      pieces[Pieces::KING as usize],
+      board,
+      side,
+      legal_check,
+    ));
 
     if legal_check {
-      let mut legal_moves: Vec<Move> = vec![];
-      for m in moves {
-        let mut clone = board.clone();
-        clone.apply_move(m);
-
-        let opside_moves = Self::gen_moves(clone, !side, false);
-
-        let mut is_legal = true;
-
-        for op_move in opside_moves {
-          if op_move.capture == Some(Pieces::KING) {
-            is_legal = false;
-            continue;
-          }
-        }
-
-        if is_legal {
-          legal_moves.push(m);
-        }
-      }
-      moves = legal_moves;
+      moves.retain(|m| {
+        let mut clone = board;
+        clone.apply_move(*m);
+        !Self::is_square_attacked(clone, clone.king_square(side), !side)
+      });
     }
 
     moves
+  }
+
+  /// Returns true if `sq` is attacked by any piece of side `by`.
+  pub fn is_square_attacked(board: Board, sq: u8, by: Sides) -> bool {
+    let pieces = board.bb_pieces[by as usize];
+    let (file, rank) = ((sq % 8) as i8, (sq / 8) as i8);
+
+    // Pawns. A white pawn on the previous rank attacks forwards, i.e. it must
+    // sit one rank "behind" the target from its own point of view.
+    let pawn_offsets: [(i8, i8); 2] = if by == Sides::WHITE {
+      [(-1, -1), (1, -1)]
+    } else {
+      [(-1, 1), (1, 1)]
+    };
+    for &(df, dr) in pawn_offsets.iter() {
+      if let Some(from) = Self::offset_square(file, rank, df, dr) {
+        if pieces[Pieces::PAWN as usize] & BitBoard::from_pos(from) != BitBoard(0) {
+          return true;
+        }
+      }
+    }
+
+    for &(df, dr) in Self::KNIGHT_STEPS.iter() {
+      if let Some(from) = Self::offset_square(file, rank, df, dr) {
+        if pieces[Pieces::KNIGHT as usize] & BitBoard::from_pos(from) != BitBoard(0) {
+          return true;
+        }
+      }
+    }
+
+    for &(df, dr) in Self::KING_STEPS.iter() {
+      if let Some(from) = Self::offset_square(file, rank, df, dr) {
+        if pieces[Pieces::KING as usize] & BitBoard::from_pos(from) != BitBoard(0) {
+          return true;
+        }
+      }
+    }
+
+    let queens = pieces[Pieces::QUEEN as usize];
+    let bishops = pieces[Pieces::BISHOP as usize] | queens;
+    let rooks = pieces[Pieces::ROOK as usize] | queens;
+    let occupied = board.bb_sides[0] | board.bb_sides[1];
+
+    for &(df, dr) in Self::BISHOP_DIRS.iter() {
+      let mut f = file + df;
+      let mut r = rank + dr;
+      while (0..8).contains(&f) && (0..8).contains(&r) {
+        let from = (r * 8 + f) as u8;
+        let bb = BitBoard::from_pos(from);
+        if bishops & bb != BitBoard(0) {
+          return true;
+        }
+        // Any other piece blocks the ray
+        if occupied & bb != BitBoard(0) {
+          break;
+        }
+        f += df;
+        r += dr;
+      }
+    }
+
+    for &(df, dr) in Self::ROOK_DIRS.iter() {
+      let mut f = file + df;
+      let mut r = rank + dr;
+      while (0..8).contains(&f) && (0..8).contains(&r) {
+        let from = (r * 8 + f) as u8;
+        let bb = BitBoard::from_pos(from);
+        if rooks & bb != BitBoard(0) {
+          return true;
+        }
+        if occupied & bb != BitBoard(0) {
+          break;
+        }
+        f += df;
+        r += dr;
+      }
+    }
+
+    false
+  }
+
+  fn offset_square(file: i8, rank: i8, df: i8, dr: i8) -> Option<u8> {
+    let f = file + df;
+    let r = rank + dr;
+    if (0..8).contains(&f) && (0..8).contains(&r) {
+      Some((r * 8 + f) as u8)
+    } else {
+      None
+    }
   }
 
   pub fn check_capture(p: u8, board: Board, side: Sides) -> Option<Pieces> {
@@ -61,531 +177,225 @@ impl MoveGen {
     capture
   }
 
+  fn push_pawn_move(
+    moves: &mut Vec<Move>, start: u8, dest: u8, capture: Option<Pieces>, promotes: bool,
+  ) {
+    if promotes {
+      for promo in [Pieces::QUEEN, Pieces::ROOK, Pieces::BISHOP, Pieces::KNIGHT] {
+        moves.push(Move {
+          promotion: Some(promo),
+          ..Move::new(start, dest, capture)
+        });
+      }
+    } else {
+      moves.push(Move::new(start, dest, capture));
+    }
+  }
+
   pub fn pawn_moves(pawns: BitBoard, board: Board, side: Sides) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
     let empty_squares: BitBoard = !(board.bb_sides[0] | board.bb_sides[1]);
 
-    let direction = if side == Sides::WHITE {
-      Self::ROW
+    let (dir, start_rank, promo_rank): (i8, i8, i8) = if side == Sides::WHITE {
+      (1, 1, 7)
     } else {
-      -Self::ROW
+      (-1, 6, 0)
     };
 
-    for s in 0..64 {
-      let position_bb = BitBoard::from_pos(s);
+    let mut bb = pawns.0;
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
 
-      if position_bb & pawns != BitBoard(0) {
-        let edge_dists: (u8, u8) = (
-          //RIGHT, LEFT Shouldn't need top and bottom
-          8 - (s % 8) - 1,
-          8 - (8 - (s % 8)),
-        );
+      let file = (s % 8) as i8;
+      let rank = (s / 8) as i8;
 
-        let target_square = if (s as i8).overflowing_add(direction).1 {
-          64 /* This becomes invalid by the if statement below */
-        } else {
-          (s as i8).overflowing_add(direction).0
-        } as u8;
+      // Straight push
+      let one_rank = rank + dir;
+      if (0..8).contains(&one_rank) {
+        let one = (one_rank * 8 + file) as u8;
+        if BitBoard::from_pos(one) & empty_squares != BitBoard(0) {
+          Self::push_pawn_move(&mut moves, s, one, None, one_rank == promo_rank);
 
-        let double_square = if !(s as i8).overflowing_add(direction * 2).1
-          && position_bb & Board::default().bb_pieces[side as usize][Pieces::PAWN as usize]
-            != BitBoard(0)
-        {
-          (s as i8).overflowing_add(direction * 2).0
-        } else {
-          64
-        } as u8;
-
-        let capture_squares: (u8, u8) = (
-          if (s as i8).overflowing_add(direction - 1).1 {
-            64
-          } else {
-            (s as i8).overflowing_add(direction - 1).0
-          } as u8,
-          if (s as i8).overflowing_add(direction + 1).1 {
-            64
-          } else {
-            (s as i8).overflowing_add(direction + 1).0
-          } as u8,
-        );
-
-        if target_square <= 63 {
-          let target_bb = BitBoard::from_pos(target_square);
-
-          if target_bb & empty_squares != BitBoard(0) {
-            moves.push(Move {
-              start: s,
-              dest: target_square,
-              capture: None,
-            });
-
-            if double_square <= 63 {
-              // Single moves has to be valid for the double move to be valid
-              let target_bb = BitBoard::from_pos(double_square);
-
-              if target_bb & empty_squares != BitBoard(0) {
-                moves.push(Move {
-                  start: s,
-                  dest: double_square,
-                  capture: None,
-                });
-              }
-            }
-          }
-        }
-
-        if capture_squares.0 <= 63 {
-          if edge_dists.1 != 0 {
-            let capture = Self::check_capture(capture_squares.0, board, side);
-
-            if capture.is_some() {
-              //println!("{} -> {} cap 0 ed: {:?}", pos_to_alph(s).unwrap(), pos_to_alph(capture_squares.0).unwrap(), edge_dists);
-              moves.push(Move {
-                start: s,
-                dest: capture_squares.0,
-                capture,
-              })
-            }
-          }
-        }
-
-        if capture_squares.1 <= 63 {
-          if edge_dists.0 != 0 {
-            let capture = Self::check_capture(capture_squares.1, board, side);
-            if capture.is_some() {
-              //println!("{} -> {} cap 1 ed: {:?}", pos_to_alph(s).unwrap(), pos_to_alph(capture_squares.1).unwrap(), edge_dists);
-              moves.push(Move {
-                start: s,
-                dest: capture_squares.1,
-                capture,
-              })
+          // Double push, only from the starting rank
+          if rank == start_rank {
+            let two_rank = rank + dir * 2;
+            let two = (two_rank * 8 + file) as u8;
+            if BitBoard::from_pos(two) & empty_squares != BitBoard(0) {
+              moves.push(Move::new(s, two, None));
             }
           }
         }
       }
+
+      for df in [-1i8, 1i8] {
+        let Some(dest) = Self::offset_square(file, rank, df, dir) else {
+          continue;
+        };
+
+        if let Some(capture) = Self::check_capture(dest, board, side) {
+          let dest_rank = (dest / 8) as i8;
+          Self::push_pawn_move(&mut moves, s, dest, Some(capture), dest_rank == promo_rank);
+        } else if board.en_passant_square == Some(dest) {
+          moves.push(Move {
+            capture: Some(Pieces::PAWN),
+            en_passant: true,
+            ..Move::new(s, dest, None)
+          });
+        }
+      }
     }
+
     moves
   }
 
-  // Possible for this to use rays in future
   pub fn bishop_moves(bishops: BitBoard, board: Board, side: Sides) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
-
-    for s in 0..64 {
-      let position_bb = BitBoard::from_pos(s);
-
-      if position_bb & bishops != BitBoard(0) {
-        let edge_dists: (u8, u8, u8, u8) = (
-          //RIGHT, LEFT, TOP, BOTTOM
-          8 - (s % 8) - 1,
-          8 - (8 - (s % 8)),
-          8 - (s / 8) - 1,
-          (s / 8),
-        );
-
-        // NE
-        for i in 1..min(edge_dists.0, edge_dists.2) + 1 {
-          let dest = s + 9 * i;
-          if dest > 63 || BitBoard::from_pos(dest) & board.bb_sides[side as usize] != BitBoard(0) {
-            break;
-          }
-
-          let capture = Self::check_capture(dest, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          } // Cant keep moving direction if there is a piece to capture
-        }
-
-        // NW
-        for i in 1..min(edge_dists.1, edge_dists.2) + 1 {
-          let dest = s + 7 * i;
-
-          if dest > 63 || BitBoard::from_pos(dest) & board.bb_sides[side as usize] != BitBoard(0) {
-            break;
-          }
-
-          let capture = Self::check_capture(dest, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s + 7 * i,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-
-        // SW
-        for i in 1..min(edge_dists.1, edge_dists.3) + 1 {
-          if s.overflowing_sub(9 * i).1
-            || BitBoard::from_pos(s - 9 * i) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s - 9 * i, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s - 9 * i,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-
-        // SE
-        for i in 1..min(edge_dists.0, edge_dists.3) + 1 {
-          if s.overflowing_sub(7 * i).1
-            || BitBoard::from_pos(s - 7 * i) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s - 7 * i, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s - 7 * i,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-      }
-    }
-    moves
-  }
-
-  pub fn knight_moves(knights: BitBoard, board: Board, side: Sides) -> Vec<Move> {
-    let mut moves: Vec<Move> = vec![];
-
-    const SHIFTS: [i8; 8] = [6, 10, 15, 17, -6, -10, -15, -17];
-
-    for s in 0..64 {
-      let position_bb = BitBoard::from_pos(s);
-
-      if position_bb & knights != BitBoard(0) {
-        let edge_dists: (u8, u8, u8, u8) = (
-          //RIGHT, LEFT, TOP, BOTTOM
-          8 - (s % 8) - 1,
-          8 - (8 - (s % 8)),
-          8 - (s / 8) - 1,
-          (s / 8),
-        );
-
-        for shift in SHIFTS {
-          let dest = (s as i8).wrapping_add(shift);
-
-          if dest > 63 || dest as u8 == s || dest < 0 {
-            continue;
-          }
-
-          // EDGE DISTS
-          // 0 = RIGHT
-          // 1 = LEFT
-          // 2 = TOP
-          // 3 = BOTTOM
-
-          // SHIFTS
-          // 6 = UP 2LEFT
-          // -6 = DOWN 2RIGHT
-          // 10 = UP 2RIGHT
-          // -10 = DOWN 2LEFT
-          // 15 = 2UP LEFT
-          // -15 = 2DOWN RIGHT
-          // 17 = 2UP RIGHT
-          // -17 = 2DOWN LEFT
-
-          let is_valid_move = match shift {
-            6 => edge_dists.1 >= 2 && edge_dists.2 >= 1,
-            10 => edge_dists.0 >= 2 && edge_dists.2 >= 1,
-            15 => edge_dists.1 >= 1 && edge_dists.2 >= 2,
-            17 => edge_dists.0 >= 1 && edge_dists.2 >= 2,
-
-            -6 => edge_dists.0 >= 2 && edge_dists.3 >= 1,
-            -10 => edge_dists.1 >= 2 && edge_dists.3 >= 1,
-            -15 => edge_dists.0 >= 1 && edge_dists.3 >= 2,
-            -17 => edge_dists.1 >= 1 && edge_dists.3 >= 2,
-            _ => false,
-          };
-
-          if is_valid_move {
-            let dest_bb = BitBoard::from_pos(dest.try_into().unwrap());
-
-            if dest_bb & board.bb_sides[side as usize] == BitBoard(0) {
-              let capture = Self::check_capture(dest.try_into().unwrap(), board, side);
-
-              moves.push(Move {
-                start: s,
-                dest: dest.try_into().unwrap(),
-                capture,
-              })
-            }
-          }
-        }
-      }
+    let mut bb = bishops.0;
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
+      Self::slide_moves(&mut moves, board, side, s, &Self::BISHOP_DIRS);
     }
     moves
   }
 
   pub fn rook_moves(rooks: BitBoard, board: Board, side: Sides) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
-
-    for s in 0..64 {
-      let position_bb = BitBoard::from_pos(s);
-      if position_bb & rooks != BitBoard(0) {
-        let edge_dists: (u8, u8, u8, u8) = (
-          //RIGHT, LEFT, TOP, BOTTOM
-          8 - (s % 8) - 1,
-          8 - (8 - (s % 8)),
-          8 - (s / 8) - 1,
-          (s / 8),
-        );
-
-        for i in 1..(edge_dists.0 + 1) {
-          if s + i > 63 || BitBoard::from_pos(s + i) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s + i, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s + i,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-
-        for i in 1..(edge_dists.1 + 1) {
-          if s.overflowing_sub(i).1
-            || BitBoard::from_pos(s - i) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s - i, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s - i,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-
-        for i in 1..(edge_dists.2 + 1) {
-          if s + i * 8 > 63
-            || BitBoard::from_pos(s + i * 8) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s + i * 8, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s + i * 8,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-
-        for i in 1..(edge_dists.3 + 1) {
-          if s.overflowing_sub(i * 8).1
-            || BitBoard::from_pos(s - i * 8) & board.bb_sides[side as usize] != BitBoard(0)
-          {
-            break;
-          }
-
-          let capture = Self::check_capture(s - i * 8, board, side);
-
-          moves.push(Move {
-            start: s,
-            dest: s - i * 8,
-            capture,
-          });
-
-          if capture.is_some() {
-            break;
-          }
-        }
-      }
+    let mut bb = rooks.0;
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
+      Self::slide_moves(&mut moves, board, side, s, &Self::ROOK_DIRS);
     }
     moves
   }
 
-  pub fn queen_moves(bb: BitBoard, board: Board, side: Sides) -> Vec<Move> {
+  pub fn queen_moves(queens: BitBoard, board: Board, side: Sides) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
-    moves.append(&mut Self::bishop_moves(bb, board, side));
-    moves.append(&mut Self::rook_moves(bb, board, side));
-    // println!("Queen Moves: {:#?} \n Len: {}", moves, moves.len());
+    let mut bb = queens.0;
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
+      Self::slide_moves(&mut moves, board, side, s, &Self::BISHOP_DIRS);
+      Self::slide_moves(&mut moves, board, side, s, &Self::ROOK_DIRS);
+    }
     moves
   }
 
-  pub fn king_moves(kings: BitBoard, board: Board, side: Sides) -> Vec<Move> {
+  fn slide_moves(moves: &mut Vec<Move>, board: Board, side: Sides, from: u8, dirs: &[(i8, i8)]) {
+    let file = (from % 8) as i8;
+    let rank = (from / 8) as i8;
+
+    for &(df, dr) in dirs.iter() {
+      let mut f = file + df;
+      let mut r = rank + dr;
+
+      while (0..8).contains(&f) && (0..8).contains(&r) {
+        let dest = (r * 8 + f) as u8;
+        let dest_bb = BitBoard::from_pos(dest);
+
+        if dest_bb & board.bb_sides[side as usize] != BitBoard(0) {
+          break;
+        }
+
+        let capture = Self::check_capture(dest, board, side);
+        moves.push(Move::new(from, dest, capture));
+
+        if capture.is_some() {
+          break;
+        }
+
+        f += df;
+        r += dr;
+      }
+    }
+  }
+
+  pub fn knight_moves(knights: BitBoard, board: Board, side: Sides) -> Vec<Move> {
     let mut moves: Vec<Move> = vec![];
+    let mut bb = knights.0;
 
-    let castle_rights: (bool, bool) = (
-      if side == Sides::WHITE {
-        board.white_can_oo
-      } else {
-        board.black_can_oo
-      },
-      if side == Sides::WHITE {
-        board.white_can_ooo
-      } else {
-        board.black_can_ooo
-      },
-    );
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
 
-    for s in 0..64 {
-      let position_bb = BitBoard::from_pos(s);
-
-      if position_bb & kings != BitBoard(0) {
-        let edge_dists: (u8, u8, u8, u8) = (
-          //RIGHT, LEFT, TOP, BOTTOM
-          8 - (s % 8) - 1,
-          8 - (8 - (s % 8)),
-          8 - (s / 8) - 1,
-          (s / 8),
-        );
-
-        if edge_dists.0 != 0 {
-          if s + 1 < 63 && BitBoard::from_pos(s + 1) & board.bb_sides[side as usize] == BitBoard(0)
-          {
-            let capture = Self::check_capture(s + 1, board, side);
-
-            moves.push(Move {
-              start: s,
-              dest: s + 1,
-              capture,
-            });
+      for &(df, dr) in Self::KNIGHT_STEPS.iter() {
+        if let Some(dest) = Self::offset_square((s % 8) as i8, (s / 8) as i8, df, dr) {
+          if BitBoard::from_pos(dest) & board.bb_sides[side as usize] != BitBoard(0) {
+            continue;
           }
-
-          if edge_dists.2 != 0 {
-            if s + 9 < 63
-              && BitBoard::from_pos(s + 9) & board.bb_sides[side as usize] == BitBoard(0)
-            {
-              let capture = Self::check_capture(s + 9, board, side);
-
-              moves.push(Move {
-                start: s,
-                dest: s + 9,
-                capture,
-              });
-            }
-          }
-
-          if edge_dists.3 != 0 {
-            if !s.overflowing_sub(7).1
-              && BitBoard::from_pos(s - 7) & board.bb_sides[side as usize] == BitBoard(0)
-            {
-              let capture = Self::check_capture(s - 7, board, side);
-
-              moves.push(Move {
-                start: s,
-                dest: s - 7,
-                capture,
-              });
-            }
-          }
-        }
-
-        if edge_dists.1 != 0 {
-          if !s.overflowing_sub(1).1
-            && BitBoard::from_pos(s - 1) & board.bb_sides[side as usize] == BitBoard(0)
-          {
-            let capture = Self::check_capture(s - 1, board, side);
-
-            moves.push(Move {
-              start: s,
-              dest: s - 1,
-              capture,
-            });
-          }
-
-          if edge_dists.2 != 0 {
-            if s + 7 < 63
-              && BitBoard::from_pos(s + 7) & board.bb_sides[side as usize] == BitBoard(0)
-            {
-              let capture = Self::check_capture(s + 7, board, side);
-
-              moves.push(Move {
-                start: s,
-                dest: s + 7,
-                capture,
-              });
-            }
-          }
-
-          if edge_dists.3 != 0 {
-            if !s.overflowing_sub(9).1
-              && BitBoard::from_pos(s - 9) & board.bb_sides[side as usize] == BitBoard(0)
-            {
-              let capture = Self::check_capture(s - 9, board, side);
-
-              moves.push(Move {
-                start: s,
-                dest: s - 9,
-                capture,
-              });
-            }
-          }
-        }
-
-        if edge_dists.2 != 0 {
-          if s + 8 < 63 && BitBoard::from_pos(s + 8) & board.bb_sides[side as usize] == BitBoard(0)
-          {
-            let capture = Self::check_capture(s + 8, board, side);
-
-            moves.push(Move {
-              start: s,
-              dest: s + 8,
-              capture,
-            });
-          }
-        }
-
-        if edge_dists.3 != 0 {
-          if !s.overflowing_sub(8).1
-            && BitBoard::from_pos(s - 8) & board.bb_sides[side as usize] == BitBoard(0)
-          {
-            let capture = Self::check_capture(s - 8, board, side);
-
-            moves.push(Move {
-              start: s,
-              dest: s - 8,
-              capture,
-            });
-          }
+          let capture = Self::check_capture(dest, board, side);
+          moves.push(Move::new(s, dest, capture));
         }
       }
     }
+
     moves
+  }
+
+  pub fn king_moves(kings: BitBoard, board: Board, side: Sides, allow_castling: bool) -> Vec<Move> {
+    let mut moves: Vec<Move> = vec![];
+    let mut bb = kings.0;
+
+    while bb != 0 {
+      let s = bb.trailing_zeros() as u8;
+      bb &= bb - 1;
+
+      for &(df, dr) in Self::KING_STEPS.iter() {
+        if let Some(dest) = Self::offset_square((s % 8) as i8, (s / 8) as i8, df, dr) {
+          if BitBoard::from_pos(dest) & board.bb_sides[side as usize] != BitBoard(0) {
+            continue;
+          }
+          let capture = Self::check_capture(dest, board, side);
+          moves.push(Move::new(s, dest, capture));
+        }
+      }
+
+      if allow_castling {
+        Self::castle_moves(&mut moves, board, side, s);
+      }
+    }
+
+    moves
+  }
+
+  fn castle_moves(moves: &mut Vec<Move>, board: Board, side: Sides, king_sq: u8) {
+    let (home, king_side, queen_side): (u8, bool, bool) = match side {
+      Sides::WHITE => (4, board.white_can_oo, board.white_can_ooo),
+      Sides::BLACK => (60, board.black_can_oo, board.black_can_ooo),
+    };
+
+    if king_sq != home {
+      return;
+    }
+
+    let occ = board.bb_sides[0] | board.bb_sides[1];
+    let rooks = board.bb_pieces[side as usize][Pieces::ROOK as usize];
+    let empty = |sq: u8| BitBoard::from_pos(sq) & occ == BitBoard(0);
+    let has_rook = |sq: u8| rooks & BitBoard::from_pos(sq) != BitBoard(0);
+
+    if king_side
+      && has_rook(home + 3)
+      && empty(home + 1)
+      && empty(home + 2)
+      && !Self::is_square_attacked(board, home, !side)
+      && !Self::is_square_attacked(board, home + 1, !side)
+      && !Self::is_square_attacked(board, home + 2, !side)
+    {
+      moves.push(Move::new(home, home + 2, None));
+    }
+
+    if queen_side
+      && has_rook(home - 4)
+      && empty(home - 1)
+      && empty(home - 2)
+      && empty(home - 3)
+      && !Self::is_square_attacked(board, home, !side)
+      && !Self::is_square_attacked(board, home - 1, !side)
+      && !Self::is_square_attacked(board, home - 2, !side)
+    {
+      moves.push(Move::new(home, home - 2, None));
+    }
   }
 }

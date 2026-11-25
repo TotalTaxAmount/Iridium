@@ -29,7 +29,7 @@ impl Fen {
   pub fn from_fen(fen: &[&str]) -> Result<Board, FenError> {
     // let parts: Vec<_> = fen.split(" ").collect();
     if fen.len() < 6 {
-      println!("Invalid FEN length expected 6 got {}", fen.len());
+      eprintln!("Invalid FEN length expected 6 got {}", fen.len());
       return Err(FenError);
     }
 
@@ -44,9 +44,10 @@ impl Fen {
       turn: side_to_play?,
       bb_pieces: pos?,
       bb_sides: [BitBoard(0); 2],
+      // parse_castling yields (K, Q, k, q) in that order
       white_can_oo: castle_rights?.0,
-      black_can_oo: castle_rights?.1,
-      white_can_ooo: castle_rights?.2,
+      white_can_ooo: castle_rights?.1,
+      black_can_oo: castle_rights?.2,
       black_can_ooo: castle_rights?.3,
       en_passant_square: en_passant?,
       half_moves: halfmoves?,

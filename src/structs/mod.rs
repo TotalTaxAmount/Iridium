@@ -227,44 +227,114 @@ impl Default for Board {
 }
 
 impl Board {
+  pub fn king_square(&self, side: Sides) -> u8 {
+    self.bb_pieces[side as usize][Pieces::KING as usize]
+      .0
+      .trailing_zeros() as u8
+  }
+
   pub fn apply_move(&mut self, m: Move) {
-    //  let op_bb: BitBoard = if BitBoard::from_pos(m.start) & self.get_sides()[0] == BitBoard(0) { self.get_sides()[0] } else { self.get_sides()[1] };
-    let side: Sides = if BitBoard::from_pos(m.start) & self.get_sides()[0] != BitBoard(0) {
+    let side = if BitBoard::from_pos(m.start) & self.bb_sides[Sides::WHITE as usize] != BitBoard(0) {
       Sides::WHITE
     } else {
       Sides::BLACK
     };
-    let mut piece: usize = 0;
+    let op_side = !side;
+
+    let from_bb = BitBoard::from_pos(m.start);
+    let to_bb = BitBoard::from_pos(m.dest);
+
+    let mut piece = Pieces::PAWN;
     for (p, ps) in self.bb_pieces[side as usize].into_iter().enumerate() {
-      if ps & BitBoard::from_pos(m.start) != BitBoard(0) {
-        piece = p;
+      if ps & from_bb != BitBoard(0) {
+        piece = Pieces::from_usize(p).unwrap_or(Pieces::PAWN);
         break;
       }
     }
 
-    // self.bb_pieces[side as usize][piece] =
-    //   self.bb_pieces[side as usize][piece] ^ BitBoard::from_pos(m.start);
-    self.bb_pieces[side as usize][piece] = self.bb_pieces[side as usize][piece]
-      ^ (BitBoard::from_pos(m.dest) | BitBoard::from_pos(m.start));
-
-    if m.capture != None {
-      let op_side = if side == Sides::WHITE {
-        Sides::BLACK
+    // Remove captured material
+    if m.en_passant {
+      // The captured pawn sits behind the destination square
+      let cap_sq = if side == Sides::WHITE {
+        m.dest - 8
       } else {
-        Sides::WHITE
+        m.dest + 8
       };
-      self.bb_pieces[op_side as usize][m.capture.unwrap() as usize] =
-        self.bb_pieces[op_side as usize][m.capture.unwrap() as usize] ^ BitBoard::from_pos(m.dest);
+      self.bb_pieces[op_side as usize][Pieces::PAWN as usize].0 &= !(1u64 << cap_sq);
+    } else if let Some(cap) = m.capture {
+      self.bb_pieces[op_side as usize][cap as usize].0 &= !to_bb.0;
+    }
+
+    // Move the piece itself
+    self.bb_pieces[side as usize][piece as usize].0 &= !from_bb.0;
+    self.bb_pieces[side as usize][piece as usize].0 |= to_bb.0;
+
+    // Promotions replace the pawn on the destination square
+    if let Some(promo) = m.promotion {
+      self.bb_pieces[side as usize][Pieces::PAWN as usize].0 &= !to_bb.0;
+      self.bb_pieces[side as usize][promo as usize].0 |= to_bb.0;
+    }
+
+    // Move the rook when castling (king moving two files)
+    if piece == Pieces::KING && (m.dest as i8 - m.start as i8).abs() == 2 {
+      let (rook_from, rook_to) = match m.dest {
+        6 => (7u8, 5u8),
+        2 => (0u8, 3u8),
+        62 => (63u8, 61u8),
+        58 => (56u8, 59u8),
+        _ => (m.dest, m.dest),
+      };
+      self.bb_pieces[side as usize][Pieces::ROOK as usize].0 &= !(1u64 << rook_from);
+      self.bb_pieces[side as usize][Pieces::ROOK as usize].0 |= 1u64 << rook_to;
+    }
+
+    // Castling rights
+    if piece == Pieces::KING {
+      match side {
+        Sides::WHITE => {
+          self.white_can_oo = false;
+          self.white_can_ooo = false;
+        }
+        Sides::BLACK => {
+          self.black_can_oo = false;
+          self.black_can_ooo = false;
+        }
+      }
+    }
+    if piece == Pieces::ROOK {
+      match m.start {
+        7 => self.white_can_oo = false,
+        0 => self.white_can_ooo = false,
+        63 => self.black_can_oo = false,
+        56 => self.black_can_ooo = false,
+        _ => {}
+      }
+    }
+    // A rook captured on its home square loses the right as well
+    match m.dest {
+      7 => self.white_can_oo = false,
+      0 => self.white_can_ooo = false,
+      63 => self.black_can_oo = false,
+      56 => self.black_can_ooo = false,
+      _ => {}
+    }
+
+    // En passant target is only set after a double pawn push
+    self.en_passant_square =
+      if piece == Pieces::PAWN && (m.dest as i8 - m.start as i8).abs() == 16 {
+        Some(((m.start as u16 + m.dest as u16) / 2) as u8)
+      } else {
+        None
+      };
+
+    if piece == Pieces::PAWN || m.capture.is_some() || m.en_passant {
+      self.half_moves = 0;
+    } else {
+      self.half_moves += 1;
     }
 
     self.bb_sides = self.get_sides();
     self.full_moves += 1;
-    //println!("{}", self.full_moves);
-    // if self.full_moves % 2 == 0 {
-    //   self.turn = Sides::WHITE;
-    // } else {
-    //   self.turn = Sides::BLACK;
-    // }
     self.turn = !self.turn;
   }
 
@@ -290,15 +360,37 @@ pub struct Move {
   pub start: u8,
   pub dest: u8,
   pub capture: Option<Pieces>,
+  pub promotion: Option<Pieces>,
+  pub en_passant: bool,
+}
+
+impl Move {
+  pub fn new(start: u8, dest: u8, capture: Option<Pieces>) -> Self {
+    Self {
+      start,
+      dest,
+      capture,
+      promotion: None,
+      en_passant: false,
+    }
+  }
 }
 
 impl fmt::Display for Move {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    let promo = match self.promotion {
+      Some(Pieces::QUEEN) => "q",
+      Some(Pieces::ROOK) => "r",
+      Some(Pieces::BISHOP) => "b",
+      Some(Pieces::KNIGHT) => "n",
+      _ => "",
+    };
     write!(
       f,
-      "{}{}",
+      "{}{}{}",
       pos_to_alph(self.start).unwrap(),
-      pos_to_alph(self.dest).unwrap()
+      pos_to_alph(self.dest).unwrap(),
+      promo
     )
   }
 }
@@ -328,14 +420,8 @@ impl Line {
 
 impl fmt::Display for Line {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    let _ = write!(f, "currline ");
     for m in self.moves.clone() {
-      let _ = write!(
-        f,
-        "{}{} ",
-        pos_to_alph(m.start).unwrap(),
-        pos_to_alph(m.dest).unwrap()
-      );
+      let _ = write!(f, "{} ", m);
     }
     write!(f, "")
   }
