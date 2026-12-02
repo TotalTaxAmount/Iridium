@@ -12,6 +12,7 @@ use structs::{print_bitboard, Board, Sides};
 use threading::ThreadPool;
 
 mod engine;
+mod hashing;
 mod lib;
 mod movegen;
 mod parsers;
@@ -87,7 +88,7 @@ impl Searcher {
     }
   }
 
-  fn search(&mut self, board: Board, constraints: &Constraints) {
+  fn search(&mut self, board: Board, history: Vec<u64>, constraints: &Constraints) {
     self.stop_and_join();
 
     let (max_depth, budget) = plan(constraints, board.turn);
@@ -97,7 +98,7 @@ impl Searcher {
     self.handle = Some(std::thread::spawn(move || {
       let mut pool = ThreadPool::new(25);
 
-      match pool.search_with_progress(board, max_depth, budget, Some(stop), print_info) {
+      match pool.search_with_progress(board, history, max_depth, budget, Some(stop), print_info) {
         Some(result) => println!("bestmove {}", result.best_move),
         None => println!("bestmove 0000"),
       }
@@ -133,6 +134,7 @@ fn perft(board: Board, depth: u8) -> u64 {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
   let mut board: Board = Board::default();
+  let mut history: Vec<u64> = vec![hashing::hash(&board)];
   let mut searcher = Searcher::new();
 
   loop {
@@ -152,11 +154,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       }
       "setoption" => {}
       "register" => {}
-      "ucinewgame" => searcher.stop_and_join(),
+      "ucinewgame" => {
+        searcher.stop_and_join();
+        history.clear();
+      }
       "position" => {
         searcher.stop_and_join();
         match Position::parse_position(&args) {
-          Ok(b) => board = b,
+          Ok((b, h)) => {
+            board = b;
+            history = h;
+          }
           Err(_) => {
             println!("info string illegal position");
             continue;
@@ -165,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
       }
       "go" => {
         let constraints = Time::parse_time(&args);
-        searcher.search(board, &constraints);
+        searcher.search(board, history.clone(), &constraints);
       }
       "stop" => searcher.stop_and_join(),
       "ponder" => {}
@@ -336,7 +344,7 @@ mod tests {
   #[test]
   fn test_search_finds_mate() {
     let board = parse("6k1/5ppp/8/8/8/8/5PPP/3Q2K1 w - - 0 1");
-    let result = ThreadPool::new(4).search(board, 3, None, None).unwrap();
+    let result = ThreadPool::new(4).search(board, vec![], 3, None, None).unwrap();
 
     assert_eq!(result.best_move.to_string(), "d1d8");
     assert!(result.score > MATE - 100.0);
@@ -345,7 +353,7 @@ mod tests {
   #[test]
   fn test_no_legal_moves_does_not_panic() {
     let board = parse("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
-    assert!(ThreadPool::new(4).search(board, 3, None, None).is_none());
+    assert!(ThreadPool::new(4).search(board, vec![], 3, None, None).is_none());
   }
 
   #[test]

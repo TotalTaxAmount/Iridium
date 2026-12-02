@@ -1,67 +1,27 @@
 use std::f32::INFINITY;
 use std::sync::{
   atomic::{AtomicBool, Ordering},
-  Arc, OnceLock,
+  Arc,
 };
 use std::time::Instant;
 
 use crate::{
+  hashing,
   movegen::movegen::MoveGen,
   structs::{Board, Line, Move, Pieces, Sides},
 };
 
 pub const MATE: f32 = 100_000.0;
 
+const TT_BITS: usize = 15;
+const TT_SIZE: usize = 1 << TT_BITS;
+const TT_MASK: usize = TT_SIZE - 1;
+
 pub struct SearchResult {
   pub best_move: Move,
   pub score: f32,
   pub depth: u8,
   pub line: Line,
-}
-
-struct Zobrist {
-  pieces: [[[u64; 64]; 6]; 2],
-  side: u64,
-  castle: [u64; 16],
-  ep: [u64; 64],
-}
-
-fn splitmix64(state: &mut u64) -> u64 {
-  *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-  let mut z = *state;
-  z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-  z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-  z ^ (z >> 31)
-}
-
-fn zobrist() -> &'static Zobrist {
-  static TABLE: OnceLock<Zobrist> = OnceLock::new();
-
-  TABLE.get_or_init(|| {
-    let mut state = 0x1234_5678_9ABC_DEF0u64;
-    let mut table = Zobrist {
-      pieces: [[[0; 64]; 6]; 2],
-      side: splitmix64(&mut state),
-      castle: [0; 16],
-      ep: [0; 64],
-    };
-
-    for side in 0..2 {
-      for piece in 0..6 {
-        for square in 0..64 {
-          table.pieces[side][piece][square] = splitmix64(&mut state);
-        }
-      }
-    }
-    for i in 0..16 {
-      table.castle[i] = splitmix64(&mut state);
-    }
-    for i in 0..64 {
-      table.ep[i] = splitmix64(&mut state);
-    }
-
-    table
-  })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,18 +54,18 @@ impl Default for TtEntry {
   }
 }
 
-const TT_BITS: usize = 15;
-const TT_SIZE: usize = 1 << TT_BITS;
-const TT_MASK: usize = TT_SIZE - 1;
-
 pub struct Engine {
   pub nodes: u64,
   deadline: Option<Instant>,
   stop: Option<Arc<AtomicBool>>,
   aborted: bool,
   tt: Vec<TtEntry>,
+  history: Vec<u64>,
+  path: Vec<u64>,
 }
 impl Engine {
+  const PASSED_BONUS: [f32; 8] = [0.0, 0.05, 0.10, 0.20, 0.35, 0.60, 1.00, 0.0];
+
   const MG_PAWN_TABLE: [i16; 64] = [
     0, 0, 0, 0, 0, 0, 0, 0, 98, 134, 61, 95, 68, 126, 34, -11, -6, 7, 26, 31, 65, 56, 25, -20, -14,
     13, 6, 21, 23, 12, 17, -23, -27, -2, -5, 12, 17, 6, 10, -25, -26, -4, -4, -10, 3, 3, 33, -12,
@@ -150,7 +110,14 @@ impl Engine {
       stop: None,
       aborted: false,
       tt: vec![TtEntry::default(); TT_SIZE],
+      history: Vec::new(),
+      path: Vec::new(),
     }
+  }
+
+  /// Game positions up to and including the root, used for repetition checks.
+  pub fn set_history(&mut self, history: Vec<u64>) {
+    self.history = history;
   }
 
   pub fn set_deadline(&mut self, deadline: Option<Instant>) {
@@ -214,8 +181,8 @@ impl Engine {
     value as f32 / 100.0
   }
 
-  /// Static evaluation from White's point of view, in pawns.
   pub fn evaluate(board: Board) -> f32 {
+    let phase = Self::phase(&board);
     let mut score = 0.0;
 
     for side in [Sides::WHITE, Sides::BLACK] {
@@ -231,8 +198,186 @@ impl Engine {
           let square = bits.trailing_zeros() as u8;
           bits &= bits - 1;
 
-          score += sign * (Self::piece_value(piece) + Self::pst(piece, side, square));
+          score += sign * Self::piece_value(piece);
+
+          let placement = if piece == Pieces::KING {
+            Self::pst(piece, side, square) * phase
+              + Self::endgame_king(&board, side, square) * (1.0 - phase)
+          } else {
+            Self::pst(piece, side, square)
+          };
+
+          score += sign * placement;
         }
+      }
+
+      score += sign * Self::pawn_score(&board, side, phase);
+    }
+
+    if board.half_moves > 70 {
+      let remaining = 100u64.saturating_sub(board.half_moves) as f32;
+      score *= (remaining / 30.0).clamp(0.0, 1.0);
+    }
+
+    score
+  }
+
+  fn phase(board: &Board) -> f32 {
+    let mut phase = 0u32;
+
+    for side in [Sides::WHITE, Sides::BLACK] {
+      let pieces = &board.bb_pieces[side as usize];
+      phase += pieces[Pieces::KNIGHT as usize].0.count_ones();
+      phase += pieces[Pieces::BISHOP as usize].0.count_ones();
+      phase += 2 * pieces[Pieces::ROOK as usize].0.count_ones();
+      phase += 4 * pieces[Pieces::QUEEN as usize].0.count_ones();
+    }
+
+    phase.min(24) as f32 / 24.0
+  }
+
+  fn file_mask(file: i32) -> u64 {
+    if (0..8).contains(&file) {
+      0x0101_0101_0101_0101u64 << file
+    } else {
+      0
+    }
+  }
+
+  fn passed_mask(side: Sides, square: u8) -> u64 {
+    let file = (square % 8) as i32;
+    let rank = (square / 8) as i32;
+
+    let files = Self::file_mask(file - 1) | Self::file_mask(file) | Self::file_mask(file + 1);
+
+    let ahead = if side == Sides::WHITE {
+      if rank >= 7 {
+        0
+      } else {
+        !0u64 << (8 * (rank + 1))
+      }
+    } else if rank == 0 {
+      0
+    } else {
+      (1u64 << (8 * rank)) - 1
+    };
+
+    files & ahead
+  }
+
+  fn is_passed_pawn(board: &Board, side: Sides, square: u8) -> bool {
+    board.bb_pieces[!side as usize][Pieces::PAWN as usize].0 & Self::passed_mask(side, square) == 0
+  }
+
+  /// Endgame king: centralization plus proximity to the passed pawns.
+  fn endgame_king(board: &Board, side: Sides, square: u8) -> f32 {
+    let file = (square % 8) as i32;
+    let rank = (square / 8) as i32;
+
+    let file_distance = (file - 3).abs().min((file - 4).abs());
+    let rank_distance = (rank - 3).abs().min((rank - 4).abs());
+    let mut value = 0.25 * (1.0 - (file_distance + rank_distance) as f32 / 6.0);
+
+    for pawn_side in [side, !side] {
+      let mut bits = board.bb_pieces[pawn_side as usize][Pieces::PAWN as usize].0;
+      while bits != 0 {
+        let pawn = bits.trailing_zeros() as u8;
+        bits &= bits - 1;
+
+        if !Self::is_passed_pawn(board, pawn_side, pawn) {
+          continue;
+        }
+
+        let pawn_file = (pawn % 8) as i32;
+        let pawn_rank = (pawn / 8) as i32;
+        let distance = ((file - pawn_file).abs() + (rank - pawn_rank).abs()) as f32;
+        value += (7.0 - distance).max(0.0) * 0.02;
+      }
+    }
+
+    value
+  }
+
+  fn pawn_score(board: &Board, side: Sides, phase: f32) -> f32 {
+    let pawns = board.bb_pieces[side as usize][Pieces::PAWN as usize].0;
+
+    if pawns == 0 {
+      return 0.0;
+    }
+
+    let enemies = board.bb_pieces[!side as usize][Pieces::PAWN as usize].0;
+    let rooks = board.bb_pieces[side as usize][Pieces::ROOK as usize].0;
+    let occupied = board.bb_sides[0].0 | board.bb_sides[1].0;
+    let passed_weight = 0.6 + 0.8 * (1.0 - phase);
+
+    let mut score = 0.0;
+
+    // Doubled pawns
+    let mut file_counts = [0u32; 8];
+    for file in 0..8 {
+      file_counts[file] = (pawns & Self::file_mask(file as i32)).count_ones();
+    }
+    for count in file_counts {
+      if count > 1 {
+        score -= 0.15 * (count - 1) as f32;
+      }
+    }
+
+    let mut bits = pawns;
+    while bits != 0 {
+      let square = bits.trailing_zeros() as u8;
+      bits &= bits - 1;
+
+      let file = (square % 8) as i32;
+      let rank = square / 8;
+      let neighbours = Self::file_mask(file - 1) | Self::file_mask(file + 1);
+
+      // Isolated pawns
+      if pawns & neighbours == 0 {
+        score -= 0.12;
+      }
+
+      if enemies & Self::passed_mask(side, square) == 0 {
+        let relative_rank = if side == Sides::WHITE { rank } else { 7 - rank } as usize;
+
+        let mut bonus = Self::PASSED_BONUS[relative_rank] * passed_weight;
+
+        // A passed pawn with a friend beside it is harder to stop
+        if pawns & neighbours != 0 {
+          bonus += 0.12;
+        }
+
+        // Blockaded passed pawns are much less dangerous
+        let front = match side {
+          Sides::WHITE if rank < 7 => Some(square + 8),
+          Sides::BLACK if rank > 0 => Some(square - 8),
+          _ => None,
+        };
+        if let Some(front) = front {
+          if occupied & (1u64 << front) != 0 {
+            bonus -= 0.15;
+          }
+        }
+
+        // A rook behind the pawn supports its advance
+        let mut same_file_rooks = rooks & Self::file_mask(file);
+        while same_file_rooks != 0 {
+          let rook = same_file_rooks.trailing_zeros() as u8;
+          same_file_rooks &= same_file_rooks - 1;
+
+          let behind = if side == Sides::WHITE {
+            rook / 8 < rank
+          } else {
+            rook / 8 > rank
+          };
+
+          if behind {
+            bonus += 0.12;
+            break;
+          }
+        }
+
+        score += bonus;
       }
     }
 
@@ -248,45 +393,38 @@ impl Engine {
     }
   }
 
-  fn hash(board: &Board) -> u64 {
-    let z = zobrist();
-    let mut hash = 0u64;
+  /// True when `key` has been seen often enough for this node to be a draw.
+  ///
+  /// A repeat inside the current search line counts immediately, because the
+  /// side to move can keep repeating. A position that only existed before the
+  /// root must have occurred twice already: this occurrence is what makes it a
+  /// threefold repetition.
+  fn is_repetition(&self, key: u64, half_moves: u64) -> bool {
+    let total = self.history.len() + self.path.len();
+    let window = (half_moves as usize).min(total);
 
-    for side in 0..2 {
-      for piece in 0..6 {
-        let mut bits = board.bb_pieces[side][piece].0;
-        while bits != 0 {
-          let square = bits.trailing_zeros() as usize;
-          bits &= bits - 1;
-          hash ^= z.pieces[side][piece][square];
+    let mut prior = 0;
+    let mut step = 2; // only positions with the same side to move can repeat
+
+    while step <= window {
+      let index = total - step;
+      let seen = if index < self.history.len() {
+        self.history[index]
+      } else {
+        self.path[index - self.history.len()]
+      };
+
+      if seen == key {
+        if step <= self.path.len() {
+          return true;
         }
+        prior += 1;
       }
+
+      step += 2;
     }
 
-    if board.turn == Sides::BLACK {
-      hash ^= z.side;
-    }
-
-    let mut rights = 0usize;
-    if board.white_can_oo {
-      rights |= 1;
-    }
-    if board.white_can_ooo {
-      rights |= 2;
-    }
-    if board.black_can_oo {
-      rights |= 4;
-    }
-    if board.black_can_ooo {
-      rights |= 8;
-    }
-    hash ^= z.castle[rights];
-
-    if let Some(square) = board.en_passant_square {
-      hash ^= z.ep[square as usize];
-    }
-
-    hash
+    prior >= 2
   }
 
   fn tt_probe(&self, key: u64) -> Option<TtEntry> {
@@ -429,9 +567,7 @@ impl Engine {
     best
   }
 
-  fn negamax(
-    &mut self, board: Board, mut alpha: f32, beta: f32, depth: u8, ply: u8,
-  ) -> (f32, Line) {
+  fn negamax(&mut self, board: Board, alpha: f32, beta: f32, depth: u8, ply: u8) -> (f32, Line) {
     self.nodes += 1;
 
     if self.time_up() {
@@ -442,11 +578,29 @@ impl Engine {
       return (0.0, Line::new());
     }
 
-    if depth == 0 {
-      return (self.quiesce(board, alpha, beta, 0, ply), Line::new());
+    let key = hashing::hash(&board);
+
+    // Repetitions are draws, so a winning side avoids them and a losing side
+    // steers into them.
+    if board.half_moves >= 4 && self.is_repetition(key, board.half_moves) {
+      return (0.0, Line::new());
     }
 
-    let key = Self::hash(&board);
+    self.path.push(key);
+
+    let result = if depth == 0 {
+      (self.quiesce(board, alpha, beta, 0, ply), Line::new())
+    } else {
+      self.negamax_node(board, alpha, beta, depth, ply, key)
+    };
+
+    self.path.pop();
+    result
+  }
+
+  fn negamax_node(
+    &mut self, board: Board, mut alpha: f32, beta: f32, depth: u8, ply: u8, key: u64,
+  ) -> (f32, Line) {
     let mut tt_move: Option<Move> = None;
 
     if let Some(entry) = self.tt_probe(key) {
@@ -526,6 +680,13 @@ impl Engine {
 
     if Self::is_draw(&board) {
       return 0.0;
+    }
+
+    if board.half_moves >= 4 {
+      let key = hashing::hash(&board);
+      if self.is_repetition(key, board.half_moves) {
+        return 0.0;
+      }
     }
 
     let in_check = MoveGen::is_square_attacked(board, board.king_square(board.turn), !board.turn);

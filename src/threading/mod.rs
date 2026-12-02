@@ -26,13 +26,14 @@ impl ThreadPool {
   }
 
   pub fn search(
-    &mut self, board: Board, max_depth: u8, budget: Option<Duration>, stop: Option<Arc<AtomicBool>>,
+    &mut self, board: Board, history: Vec<u64>, max_depth: u8, budget: Option<Duration>,
+    stop: Option<Arc<AtomicBool>>,
   ) -> Option<SearchResult> {
-    self.search_with_progress(board, max_depth, budget, stop, |_| {})
+    self.search_with_progress(board, history, max_depth, budget, stop, |_| {})
   }
 
   pub fn search_with_progress<F>(
-    &mut self, board: Board, max_depth: u8, budget: Option<Duration>,
+    &mut self, board: Board, history: Vec<u64>, max_depth: u8, budget: Option<Duration>,
     stop: Option<Arc<AtomicBool>>, mut report: F,
   ) -> Option<SearchResult>
   where
@@ -49,7 +50,13 @@ impl ThreadPool {
 
     // Engines live across iterations so the transposition table and previous
     // results carry over between depths.
-    let mut engines: Vec<Engine> = (0..num_threads).map(|_| Engine::new()).collect();
+    let mut engines: Vec<Engine> = (0..num_threads)
+      .map(|_| {
+        let mut engine = Engine::new();
+        engine.set_history(history.clone());
+        engine
+      })
+      .collect();
 
     let start = Instant::now();
     let mut best: Option<SearchResult> = None;

@@ -1,5 +1,6 @@
 use std::fmt::Error;
 
+use crate::hashing;
 use crate::lib::alph_to_pos;
 use crate::movegen::movegen::MoveGen;
 use crate::structs::{Board, Move, Pieces};
@@ -8,8 +9,11 @@ use super::fen::Fen;
 
 pub struct Position;
 impl Position {
-  pub fn parse_position(args: &[&str]) -> Result<Board, Error> {
+  /// Returns the parsed board together with the hashes of every position since
+  /// the last irreversible move, used for repetition detection.
+  pub fn parse_position(args: &[&str]) -> Result<(Board, Vec<u64>), Error> {
     let mut board: Board = Board::default();
+    let mut history: Vec<u64> = Vec::new();
     let mut token_id = 0;
 
     while let Some(t) = args.get(token_id) {
@@ -23,18 +27,30 @@ impl Position {
           token_id = end - 1;
         }
         "moves" => {
+          history.clear();
+          history.push(hashing::hash(&board));
+
           for text in &args[(token_id + 1)..] {
             let m = Self::parse_uci_move(board, text)?;
             board.apply_move(m);
+
+            // A capture or pawn move makes every earlier position irrelevant
+            // for repetition purposes.
+            if board.half_moves == 0 {
+              history.clear();
+            }
+            history.push(hashing::hash(&board));
           }
-          return Ok(board);
+
+          return Ok((board, history));
         }
         _ => {}
       }
       token_id += 1;
     }
 
-    Ok(board)
+    history.push(hashing::hash(&board));
+    Ok((board, history))
   }
 
   fn parse_uci_move(board: Board, text: &str) -> Result<Move, Error> {
